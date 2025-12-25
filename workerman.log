@@ -1,0 +1,9 @@
+2025-12-25 04:54:20 pid:319129 Workerman[ws_server.php] start in DEBUG mode
+2025-12-25 04:54:20 pid:319129 RuntimeException: stream_socket_server(): Unable to connect to tcp://192.168.109.110:8080 (Cannot assign requested address) in /home/fadli/WebSocketSDK/WebSocketSDK_PHP/vendor/walkor/workerman/src/Worker.php:2465
+Stack trace:
+#0 [internal function]: Workerman\Worker::{closure:Workerman\Worker::checkPortAvailable():2464}()
+#1 /home/fadli/WebSocketSDK/WebSocketSDK_PHP/vendor/walkor/workerman/src/Worker.php(2467): stream_socket_server()
+#2 /home/fadli/WebSocketSDK/WebSocketSDK_PHP/vendor/walkor/workerman/src/Worker.php(585): Workerman\Worker::checkPortAvailable()
+#3 /home/fadli/WebSocketSDK/WebSocketSDK_PHP/ws_server.php(421): Workerman\Worker::runAll()
+#4 {main}
+2025-12-25 05:08:03 pid:327859 Workerman[ws_server.php] start in DEBUG mode

@@ -6,9 +6,20 @@ require_once __DIR__ . '/vendor/autoload.php';
 include "ws_connection.php";
 include "ws_dev_event.php";
 include "config.inc.php";
+include "WebhookManager.php";
 
 // set your timezone
 date_default_timezone_set("Asia/Shanghai");
+
+// Initialize Webhook Manager
+$webhookManager = null;
+function getWebhookManager() {
+    global $webhookManager;
+    if ($webhookManager === null) {
+        $webhookManager = WebhookManager::getInstance();
+    }
+    return $webhookManager;
+}
 
 $context = [
     'ssl' => [
@@ -21,12 +32,12 @@ $context = [
 // Create a Websocket server
 if ($Use_WSS)
 {
-	$ws_worker = new Worker('websocket://192.168.109.110:' . $Port, $context);
+	$ws_worker = new Worker('websocket://0.0.0.0:' . $Port, $context);
 	$ws_worker->transport = 'ssl';
 }
 else
 {
-	$ws_worker = new Worker('websocket://192.168.109.110:' . $Port);
+	$ws_worker = new Worker('websocket://0.0.0.0:' . $Port);
 }
 
 
@@ -158,6 +169,243 @@ function onBrowserClearUpdatedUserIds($ws_conn, $xml)
 	}
 }
 
+// ==================== WEBHOOK BROWSER HANDLERS ====================
+
+function onBrowserGetWebhooks($ws_conn, $xml)
+{
+	$retxml = new DOMDocument("1.0");
+	$retxml->formatOutput = true;
+
+	$m = $retxml->createElement('Message');
+	$retxml->appendChild($m);
+	$m->appendChild($retxml->createElement("Response", $xml->Request));
+
+	try {
+		$webhooks = getWebhookManager()->getAllWebhooks();
+		
+		foreach ($webhooks as $webhook) {
+			$wh = $retxml->createElement("Webhook");
+			$wh->appendChild($retxml->createElement("Id", $webhook['id']));
+			$wh->appendChild($retxml->createElement("Name", $webhook['name']));
+			$wh->appendChild($retxml->createElement("Url", $webhook['url']));
+			$wh->appendChild($retxml->createElement("Method", $webhook['method']));
+			$wh->appendChild($retxml->createElement("Headers", json_encode($webhook['headers'])));
+			$wh->appendChild($retxml->createElement("PayloadTemplate", json_encode($webhook['payload_template'])));
+			$wh->appendChild($retxml->createElement("SecretKey", $webhook['secret_key'] ?? ''));
+			$wh->appendChild($retxml->createElement("IsActive", $webhook['is_active']));
+			$wh->appendChild($retxml->createElement("RetryCount", $webhook['retry_count']));
+			$wh->appendChild($retxml->createElement("Timeout", $webhook['timeout']));
+			$wh->appendChild($retxml->createElement("CreatedAt", $webhook['created_at']));
+			
+			// Get triggers for this webhook
+			$triggers = getWebhookManager()->getTriggersByWebhook($webhook['id']);
+			foreach ($triggers as $trigger) {
+				$tr = $retxml->createElement("Trigger");
+				$tr->appendChild($retxml->createElement("TriggerId", $trigger['id']));
+				$tr->appendChild($retxml->createElement("EventType", $trigger['event_type']));
+				$tr->appendChild($retxml->createElement("FilterConditions", json_encode($trigger['filter_conditions'])));
+				$tr->appendChild($retxml->createElement("TriggerActive", $trigger['is_active']));
+				$wh->appendChild($tr);
+			}
+			
+			$m->appendChild($wh);
+		}
+		
+		$m->appendChild($retxml->createElement("Result", "OK"));
+	} catch (Exception $e) {
+		$m->appendChild($retxml->createElement("Result", "Fail"));
+		$m->appendChild($retxml->createElement("Error", $e->getMessage()));
+	}
+
+	WsConnection::sendData($ws_conn, $retxml->saveXML());
+}
+
+function onBrowserCreateWebhook($ws_conn, $xml)
+{
+	$retxml = new DOMDocument("1.0");
+	$retxml->formatOutput = true;
+
+	$m = $retxml->createElement('Message');
+	$retxml->appendChild($m);
+	$m->appendChild($retxml->createElement("Response", $xml->Request));
+
+	try {
+		$data = [
+			'name' => (string)$xml->Name,
+			'url' => (string)$xml->Url,
+			'method' => (string)($xml->Method ?: 'POST'),
+			'headers' => json_decode((string)$xml->Headers, true) ?: [],
+			'payload_template' => json_decode((string)$xml->PayloadTemplate, true) ?: [],
+			'secret_key' => (string)$xml->SecretKey ?: null,
+			'is_active' => (int)($xml->IsActive ?? 1),
+			'retry_count' => (int)($xml->RetryCount ?? 3),
+			'timeout' => (int)($xml->Timeout ?? 30)
+		];
+
+		$webhookId = getWebhookManager()->createWebhook($data);
+
+		// Create triggers if provided
+		$eventTypes = (string)$xml->EventTypes;
+		if (!empty($eventTypes)) {
+			$events = explode(',', $eventTypes);
+			foreach ($events as $eventType) {
+				$eventType = trim($eventType);
+				if (!empty($eventType)) {
+					$filterConditions = json_decode((string)$xml->FilterConditions, true) ?: [];
+					getWebhookManager()->createTrigger($webhookId, $eventType, $filterConditions);
+				}
+			}
+		}
+
+		$m->appendChild($retxml->createElement("WebhookId", $webhookId));
+		$m->appendChild($retxml->createElement("Result", "OK"));
+	} catch (Exception $e) {
+		$m->appendChild($retxml->createElement("Result", "Fail"));
+		$m->appendChild($retxml->createElement("Error", $e->getMessage()));
+	}
+
+	WsConnection::sendData($ws_conn, $retxml->saveXML());
+}
+
+function onBrowserUpdateWebhook($ws_conn, $xml)
+{
+	$retxml = new DOMDocument("1.0");
+	$retxml->formatOutput = true;
+
+	$m = $retxml->createElement('Message');
+	$retxml->appendChild($m);
+	$m->appendChild($retxml->createElement("Response", $xml->Request));
+
+	try {
+		$webhookId = (int)$xml->WebhookId;
+		$data = [];
+
+		if (!empty((string)$xml->Name)) $data['name'] = (string)$xml->Name;
+		if (!empty((string)$xml->Url)) $data['url'] = (string)$xml->Url;
+		if (!empty((string)$xml->Method)) $data['method'] = (string)$xml->Method;
+		if (!empty((string)$xml->Headers)) $data['headers'] = json_decode((string)$xml->Headers, true);
+		if (!empty((string)$xml->PayloadTemplate)) $data['payload_template'] = json_decode((string)$xml->PayloadTemplate, true);
+		if (isset($xml->SecretKey)) $data['secret_key'] = (string)$xml->SecretKey;
+		if (isset($xml->IsActive)) $data['is_active'] = (int)$xml->IsActive;
+		if (isset($xml->RetryCount)) $data['retry_count'] = (int)$xml->RetryCount;
+		if (isset($xml->Timeout)) $data['timeout'] = (int)$xml->Timeout;
+
+		getWebhookManager()->updateWebhook($webhookId, $data);
+		$m->appendChild($retxml->createElement("Result", "OK"));
+	} catch (Exception $e) {
+		$m->appendChild($retxml->createElement("Result", "Fail"));
+		$m->appendChild($retxml->createElement("Error", $e->getMessage()));
+	}
+
+	WsConnection::sendData($ws_conn, $retxml->saveXML());
+}
+
+function onBrowserDeleteWebhook($ws_conn, $xml)
+{
+	$retxml = new DOMDocument("1.0");
+	$retxml->formatOutput = true;
+
+	$m = $retxml->createElement('Message');
+	$retxml->appendChild($m);
+	$m->appendChild($retxml->createElement("Response", $xml->Request));
+
+	try {
+		$webhookId = (int)$xml->WebhookId;
+		getWebhookManager()->deleteWebhook($webhookId);
+		$m->appendChild($retxml->createElement("Result", "OK"));
+	} catch (Exception $e) {
+		$m->appendChild($retxml->createElement("Result", "Fail"));
+		$m->appendChild($retxml->createElement("Error", $e->getMessage()));
+	}
+
+	WsConnection::sendData($ws_conn, $retxml->saveXML());
+}
+
+function onBrowserGetWebhookLogs($ws_conn, $xml)
+{
+	$retxml = new DOMDocument("1.0");
+	$retxml->formatOutput = true;
+
+	$m = $retxml->createElement('Message');
+	$retxml->appendChild($m);
+	$m->appendChild($retxml->createElement("Response", $xml->Request));
+
+	try {
+		$webhookId = !empty((string)$xml->WebhookId) ? (int)$xml->WebhookId : null;
+		$limit = (int)($xml->Limit ?? 100);
+		$offset = (int)($xml->Offset ?? 0);
+
+		$logs = getWebhookManager()->getWebhookLogs($webhookId, $limit, $offset);
+
+		foreach ($logs as $log) {
+			$lg = $retxml->createElement("Log");
+			$lg->appendChild($retxml->createElement("LogId", $log['id']));
+			$lg->appendChild($retxml->createElement("WebhookId", $log['webhook_id']));
+			$lg->appendChild($retxml->createElement("EventType", $log['event_type']));
+			$lg->appendChild($retxml->createElement("RequestUrl", $log['request_url']));
+			$lg->appendChild($retxml->createElement("RequestMethod", $log['request_method']));
+			$lg->appendChild($retxml->createElement("ResponseStatus", $log['response_status']));
+			$lg->appendChild($retxml->createElement("ExecutionTimeMs", $log['execution_time_ms']));
+			$lg->appendChild($retxml->createElement("Success", $log['success']));
+			$lg->appendChild($retxml->createElement("ErrorMessage", $log['error_message'] ?? ''));
+			$lg->appendChild($retxml->createElement("RetryAttempt", $log['retry_attempt']));
+			$lg->appendChild($retxml->createElement("CreatedAt", $log['created_at']));
+			$m->appendChild($lg);
+		}
+
+		$m->appendChild($retxml->createElement("Result", "OK"));
+	} catch (Exception $e) {
+		$m->appendChild($retxml->createElement("Result", "Fail"));
+		$m->appendChild($retxml->createElement("Error", $e->getMessage()));
+	}
+
+	WsConnection::sendData($ws_conn, $retxml->saveXML());
+}
+
+function onBrowserTestWebhook($ws_conn, $xml)
+{
+	$retxml = new DOMDocument("1.0");
+	$retxml->formatOutput = true;
+
+	$m = $retxml->createElement('Message');
+	$retxml->appendChild($m);
+	$m->appendChild($retxml->createElement("Response", $xml->Request));
+
+	try {
+		$webhookId = (int)$xml->WebhookId;
+		$webhook = getWebhookManager()->getWebhook($webhookId);
+
+		if (!$webhook) {
+			throw new Exception("Webhook not found");
+		}
+
+		// Create test event data
+		$testEventData = [
+			'device_sn' => 'TEST_DEVICE',
+			'event' => 'TestEvent',
+			'time' => date('Y-m-d H:i:s'),
+			'user_id' => 'TEST_USER',
+			'action' => 'Test',
+			'test' => true
+		];
+
+		$result = getWebhookManager()->executeWebhook($webhook, 'TestEvent', $testEventData);
+
+		$m->appendChild($retxml->createElement("Success", $result['success'] ? '1' : '0'));
+		$m->appendChild($retxml->createElement("StatusCode", $result['status']));
+		$m->appendChild($retxml->createElement("ResponseBody", substr($result['body'], 0, 1000)));
+		if ($result['error']) {
+			$m->appendChild($retxml->createElement("ErrorMessage", $result['error']));
+		}
+		$m->appendChild($retxml->createElement("Result", "OK"));
+	} catch (Exception $e) {
+		$m->appendChild($retxml->createElement("Result", "Fail"));
+		$m->appendChild($retxml->createElement("Error", $e->getMessage()));
+	}
+
+	WsConnection::sendData($ws_conn, $retxml->saveXML());
+}
+
 function onRegister($ws_conn, $xml)
 {
 	$ws_conn->_dev_sn = $xml->DeviceSerialNo;
@@ -176,6 +424,18 @@ function onRegister($ws_conn, $xml)
 
 	$retdata = $retxml->saveXML();
 	WsConnection::sendData($ws_conn, $retdata);
+
+	// Trigger DeviceOnline webhook
+	try {
+		getWebhookManager()->triggerEvent('DeviceOnline', [
+			'device_sn' => (string)$ws_conn->_dev_sn,
+			'cloud_id' => (string)$ws_conn->_cloud_id,
+			'session_id' => $ws_conn->_session_id,
+			'time' => date('Y-m-d H:i:s')
+		]);
+	} catch (Exception $e) {
+		echo "Webhook error: " . $e->getMessage() . "\n";
+	}
 }
 
 function onLogin($ws_conn, $xml)
@@ -297,6 +557,32 @@ function onDeviceEvent($ws_conn, $xml)
 	
 	$ev = new DevEvent($dev_sn, $event, $time, $logid, $userid, $adminid, $action, $attendstat, $apstat, $jobcode, $photo, $attend_only, $expired, $latitude, $longitude);
 
+	// Trigger webhooks for this event
+	try {
+		$eventData = [
+			'device_sn' => (string)$dev_sn,
+			'event' => (string)$event,
+			'time' => $time,
+			'log_id' => (string)$logid,
+			'user_id' => (string)$userid,
+			'admin_id' => (string)$adminid,
+			'action' => (string)$action,
+			'attend_stat' => (string)$attendstat,
+			'ap_stat' => (string)$apstat,
+			'job_code' => (string)$jobcode,
+			'photo' => (string)$photo,
+			'latitude' => (string)$latitude,
+			'longitude' => (string)$longitude,
+			'attend_only' => $attend_only,
+			'expired' => $expired,
+			'session_id' => $ws_conn->_session_id,
+			'cloud_id' => $ws_conn->_cloud_id
+		];
+		getWebhookManager()->triggerEvent((string)$event, $eventData);
+	} catch (Exception $e) {
+		echo "Webhook error: " . $e->getMessage() . "\n";
+	}
+
 	$m->appendChild($retxml->createElement("Result", "OK"));
 
 	$retdata = $retxml->saveXML();
@@ -371,6 +657,24 @@ $ws_worker->onMessage = function ($connection, $data) {
 			case "browserClearAllUpdatedUsers": // clear all update users from Browser
 				onBrowserClearUpdatedUserIds($cur_conn, $xml);
 				break;
+			case "browserGetWebhooks": // get all webhooks
+				onBrowserGetWebhooks($cur_conn, $xml);
+				break;
+			case "browserCreateWebhook": // create webhook
+				onBrowserCreateWebhook($cur_conn, $xml);
+				break;
+			case "browserUpdateWebhook": // update webhook
+				onBrowserUpdateWebhook($cur_conn, $xml);
+				break;
+			case "browserDeleteWebhook": // delete webhook
+				onBrowserDeleteWebhook($cur_conn, $xml);
+				break;
+			case "browserGetWebhookLogs": // get webhook logs
+				onBrowserGetWebhookLogs($cur_conn, $xml);
+				break;
+			case "browserTestWebhook": // test webhook
+				onBrowserTestWebhook($cur_conn, $xml);
+				break;
 			case "Register":		// register cmd from device
 				onRegister($cur_conn, $xml);
 				break;
@@ -414,7 +718,24 @@ $ws_worker->onWebSocketPing = function($connection, $data) {
 // Emitted when connection closed
 $ws_worker->onClose = function ($connection) {
 	echo "Connection closed\n";
-    unset(WsConnection::$connections[$connection->id]);
+	
+	// Trigger DeviceOffline webhook if it's a device connection
+	if (isset(WsConnection::$connections[$connection->id])) {
+		$conn = WsConnection::$connections[$connection->id];
+		if (!empty($conn->_dev_sn)) {
+			try {
+				getWebhookManager()->triggerEvent('DeviceOffline', [
+					'device_sn' => (string)$conn->_dev_sn,
+					'cloud_id' => (string)$conn->_cloud_id,
+					'session_id' => $conn->_session_id,
+					'time' => date('Y-m-d H:i:s')
+				]);
+			} catch (Exception $e) {
+				echo "Webhook error: " . $e->getMessage() . "\n";
+			}
+		}
+		unset(WsConnection::$connections[$connection->id]);
+	}
 };
 
 // Run worker
